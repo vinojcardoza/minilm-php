@@ -122,9 +122,46 @@ final class Similarity
         if ($topK !== null && $topK < 0) {
             throw new InvalidArgumentException('topK must be ≥ 0');
         }
+        if (!$corpus) {
+            return [];
+        }
+
+        // For large K, sorting once beats maintaining and draining a heap.
+        $heap = $topK > 0 && $topK <= intdiv(count($corpus), 4) ? new \SplMinHeap() : null;
         $hits = [];
-        foreach (array_values($corpus) as $i => $vector) {
-            $hits[] = ['index' => $i, 'score' => Vector::cosine($query, $vector)];
+        $queryNorm = Vector::norm($query);
+        $i = -1;
+        foreach ($corpus as $vector) {
+            ++$i;
+            // Match Vector::cosine: only dot validates lengths, even for K = 0.
+            $den = $queryNorm * Vector::norm($vector);
+            $score = $den > 0.0 ? Vector::dot($query, $vector) / $den : 0.0;
+            if ($topK === 0) {
+                continue;
+            }
+            if ($heap === null) {
+                $hits[] = ['index' => $i, 'score' => $score];
+                continue;
+            }
+            if (is_nan($score)) {
+                // NaN has no consistent heap order. Reproduce the original usort.
+                return array_slice(self::search($query, $corpus), 0, $topK);
+            }
+            // Lexicographic minimum: lowest score, latest position on ties.
+            if ($i >= $topK) {
+                if ($score <= $heap->top()[0]) {
+                    continue;
+                }
+                $heap->extract();
+            }
+            $heap->insert([$score, -$i]);
+        }
+        if ($heap !== null) {
+            foreach ($heap as [$score, $negativeIndex]) {
+                $hits[] = ['index' => -$negativeIndex, 'score' => $score];
+            }
+
+            return array_reverse($hits);
         }
         // Stable sort by descending score (usort is stable since PHP 8.0).
         usort($hits, static fn (array $a, array $b): int => $b['score'] <=> $a['score']);

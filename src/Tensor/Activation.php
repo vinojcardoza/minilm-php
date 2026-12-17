@@ -46,9 +46,10 @@ final class Activation
 
     /**
      * Taylor coefficients of erf around each grid point x₀ = i / GRID:
-     * erf(x₀ + d) = Σₙ table[i][n] · dⁿ. Built on first use.
+     * erf(x₀ + d) = Σₙ table[i * TERMS + n] · dⁿ. Keep the coefficients
+     * contiguous so the inner loop needn't fetch a PHP array per value.
      *
-     * @var list<list<float>>|null
+     * @var list<float>|null
      */
     private static ?array $table = null;
 
@@ -61,11 +62,37 @@ final class Activation
      */
     public static function gelu(Matrix $a): Matrix
     {
+        // Read the coefficient table once per matrix, not once per feature.
+        $c = self::$table ??= self::buildTable();
         $out = [];
         foreach ($a->data as $ra) {
             $row = [];
-            foreach ($ra as $v) {
-                $row[] = 0.5 * $v * (1.0 + self::erf($v * self::INV_SQRT2));
+            $n = count($ra);
+            for ($j = 0; $j < $n; ++$j) {
+                $v = $ra[$j];
+                $x = $v * self::INV_SQRT2;
+                $ax = $x < 0.0 ? -$x : $x;
+                if (!($ax < self::SATURATION)) {
+                    $row[] = self::geluValue($v); // includes NaN and infinities
+                    continue;
+                }
+                // Inline erf's Horner loop here. The scalar call is expensive
+                // over 1,536 features per token. Keep the same evaluation order.
+                $i = (int) ($ax * self::GRID + 0.5);
+                // GRID is a power of two. Scaling by its reciprocal is exact
+                // and avoids the integer result of PHP's division at whole points.
+                $d = $ax - $i * (1.0 / self::GRID);
+                $p = $i * self::TERMS;
+                $r = $c[$p + 8] + $d * $c[$p + 9];
+                $r = $c[$p + 7] + $d * $r;
+                $r = $c[$p + 6] + $d * $r;
+                $r = $c[$p + 5] + $d * $r;
+                $r = $c[$p + 4] + $d * $r;
+                $r = $c[$p + 3] + $d * $r;
+                $r = $c[$p + 2] + $d * $r;
+                $r = $c[$p + 1] + $d * $r;
+                $r = $c[$p] + $d * $r;
+                $row[] = 0.5 * $v * (1.0 + ($x < 0 ? -$r : $r));
             }
             $out[] = $row;
         }
@@ -103,14 +130,21 @@ final class Activation
             return is_nan($x) ? NAN : ($x > 0 ? 1.0 : -1.0);
         }
 
-        $table = self::$table ??= self::buildTable();
+        $c = self::$table ??= self::buildTable();
         $i = (int) ($ax * self::GRID + 0.5);          // nearest grid point
-        $d = $ax - $i / self::GRID;                    // |d| ≤ 1/64
-        $c = $table[$i];
+        $d = $ax - $i * (1.0 / self::GRID);           // |d| ≤ 1/64
+        $p = $i * self::TERMS;
 
         // Horner's rule over the 10 coefficients, unrolled.
-        $r = $c[0] + $d * ($c[1] + $d * ($c[2] + $d * ($c[3] + $d * ($c[4]
-            + $d * ($c[5] + $d * ($c[6] + $d * ($c[7] + $d * ($c[8] + $d * $c[9]))))))));
+        $r = $c[$p + 8] + $d * $c[$p + 9];
+        $r = $c[$p + 7] + $d * $r;
+        $r = $c[$p + 6] + $d * $r;
+        $r = $c[$p + 5] + $d * $r;
+        $r = $c[$p + 4] + $d * $r;
+        $r = $c[$p + 3] + $d * $r;
+        $r = $c[$p + 2] + $d * $r;
+        $r = $c[$p + 1] + $d * $r;
+        $r = $c[$p] + $d * $r;
 
         return $x < 0 ? -$r : $r;
     }
@@ -210,7 +244,7 @@ final class Activation
      * so the n-th Taylor coefficient is erf⁽ⁿ⁾(x₀) / n!. The constant term
      * comes from erfReference().
      *
-     * @return list<list<float>> One row of TERMS coefficients per grid point.
+     * @return list<float> TERMS consecutive coefficients per grid point.
      */
     private static function buildTable(): array
     {
@@ -220,16 +254,15 @@ final class Activation
             $x0 = $i / self::GRID;
             $g = self::TWO_OVER_SQRT_PI * exp(-$x0 * $x0);
 
-            $coeffs = [self::erfReference($x0)];
+            $table[] = self::erfReference($x0);
             $hPrev = 0.0;          // H₋₁ (unused, multiplied by 0)
             $h = 1.0;              // H₀
             $factorial = 1.0;      // n!
             for ($m = 0; $m < self::TERMS - 1; $m++) {
                 $factorial *= $m + 1;                                   // (m+1)!
-                $coeffs[] = (($m % 2) ? -1.0 : 1.0) * $h * $g / $factorial;
+                $table[] = (($m % 2) ? -1.0 : 1.0) * $h * $g / $factorial;
                 [$hPrev, $h] = [$h, 2 * $x0 * $h - 2 * $m * $hPrev];    // Hₘ₊₁
             }
-            $table[] = $coeffs;
         }
 
         return $table;

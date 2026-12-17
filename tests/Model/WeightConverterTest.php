@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MinilmPhp\Tests\Model;
 
 use InvalidArgumentException;
+use MinilmPhp\Layers\Encoder;
 use MinilmPhp\Model\ModelConfig;
 use MinilmPhp\Model\ModelLoader;
 use MinilmPhp\Model\WeightConverter;
@@ -75,6 +76,20 @@ final class WeightConverterTest extends TestCase
         $this->assertTrue(is_file("{$this->target}/vocab.txt"));
         $this->assertTrue(is_file("{$this->target}/pooling_config.json"));
         $this->assertTrue(!is_file("{$this->target}/weights.bin.tmp"));
+    }
+
+    public function testDenseIrregularModelKeepsOrdinaryRows(): void
+    {
+        (new WeightConverter())->convert($this->source, $this->target);
+        $loader = ModelLoader::load($this->target);
+        $name = 'encoder.layer.0.intermediate.dense.weight';
+        $this->assertThrows(InvalidArgumentException::class, fn () => $loader->projection($name));
+        $this->assertSame([8, 4], $loader->matrix($name)->shape());
+        $encoder = Encoder::fromLoader($loader);
+        $first = $encoder->forward([1, 2, 3]);
+        $this->assertSame([3, 4], $first->shape());
+        $encoder->forward([4]);
+        $this->assertSame($first->data, $encoder->forward([1, 2, 3])->data);
     }
 
     public function testEmbeddingRowLookup(): void

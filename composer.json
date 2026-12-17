@@ -41,7 +41,11 @@
         "ext-intl": "*",
         "ext-mbstring": "*"
     },
+    "suggest": {
+        "ext-pcntl": "Optional process control for CLI applications"
+    },
     "bin": [
+        "bin/minilm-embed",
         "bin/minilm-download-model",
         "bin/minilm-convert-weights"
     ],

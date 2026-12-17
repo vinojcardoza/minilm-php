@@ -18,7 +18,7 @@ use MinilmPhp\Tokenizer\Encoding;
  * The output is one contextual 384-dimensional vector per token (Hugging
  * Face's last_hidden_state). Stage 05 pools these into a sentence embedding.
  *
- * Loading reads all encoder weights into memory (~310 MB as PHP arrays, ~1 s);
+ * Loading keeps MiniLM's encoder weights in memory (about 215 MB on 64-bit PHP);
  * create one Encoder and reuse it.
  */
 final readonly class Encoder
@@ -68,9 +68,7 @@ final readonly class Encoder
      */
     public function forward(array $ids, ?array $typeIds = null, ?array $attentionMask = null): Matrix
     {
-        $states = $this->hiddenStates($ids, $typeIds, $attentionMask);
-
-        return $states[count($states) - 1];
+        return $this->run($ids, $typeIds, $attentionMask, false)[0];
     }
 
     /**
@@ -114,6 +112,12 @@ final readonly class Encoder
      */
     public function hiddenStates(array $ids, ?array $typeIds = null, ?array $attentionMask = null): array
     {
+        return $this->run($ids, $typeIds, $attentionMask, true);
+    }
+
+    /** @return list<Matrix> All states for inspection, or just the final state for inference. */
+    private function run(array $ids, ?array $typeIds, ?array $attentionMask, bool $keepStates): array
+    {
         $n = count($ids);
         if ($n === 0) {
             throw new InvalidArgumentException('Encoder: the token sequence is empty');
@@ -129,11 +133,14 @@ final readonly class Encoder
         }
 
         $x = $this->embedding->forward(array_values($ids), array_values($typeIds));
-        $states = [$x];
+        $states = [];
         foreach ($this->layers as $layer) {
+            if ($keepStates) {
+                $states[] = $x;
+            }
             $x = $layer->forward($x, $attentionMask);
-            $states[] = $x;
         }
+        $states[] = $x;
 
         return $states;
     }

@@ -22,7 +22,7 @@ use MinilmPhp\Model\MiniLM;
  */
 final class Embeddings
 {
-    /** @var array<string, list<float>> Text => embedding, least recently used first. */
+    /** @var array<array-key, list<float>> Text => embedding, next victim first. */
     private array $cache = [];
 
     /**
@@ -59,17 +59,23 @@ final class Embeddings
 
         $vector = $this->model->embed($text);
         if ($this->cacheSize > 0) {
-            if (count($this->cache) >= $this->cacheSize) {
-                unset($this->cache[array_key_first($this->cache)]); // evict least recently used
-            }
-            $this->cache[$text] = $vector;
+            $this->remember($text, $vector);
         }
 
         return $vector;
     }
 
+    /** @param list<float> $vector */
+    private function remember(string $text, array $vector): void
+    {
+        if (count($this->cache) >= $this->cacheSize) {
+            unset($this->cache[array_key_first($this->cache)]);
+        }
+        $this->cache[$text] = $vector;
+    }
+
     /**
-     * Embed several texts; repeated texts are computed once.
+     * Embed several texts. With caching enabled, repeated texts are computed once.
      *
      * @param list<string> $texts Texts to embed.
      *
@@ -77,7 +83,47 @@ final class Embeddings
      */
     public function embedMany(array $texts): array
     {
-        return array_map($this->embed(...), array_values($texts));
+        $texts = array_values($texts);
+        if ($this->cacheSize === 0 || count($texts) <= $this->cacheSize) {
+            return array_map($this->embed(...), $texts);
+        }
+
+        // Long lists of duplicates may still fit. Keep ordinary LRU in that case.
+        $first = [];
+        foreach ($texts as $i => $text) {
+            if (!is_string($text)) {
+                return array_map($this->embed(...), $texts);
+            }
+            $first[$text] ??= $i;
+        }
+        if (count($first) <= $this->cacheSize) {
+            return array_map($this->embed(...), $texts);
+        }
+
+        // Delay admissions until every old hit has been read. Store only indices
+        // into the required output, so even distant duplicates share one vector.
+        $result = $misses = [];
+        foreach ($texts as $i => $text) {
+            if ($first[$text] !== $i) {
+                $result[] = $result[$first[$text]];
+            } elseif (isset($this->cache[$text])) {
+                // Don't promote a whole scan over the previous working set.
+                $result[] = $this->cache[$text];
+            } else {
+                $result[] = $this->model->embed($text);
+                $misses[] = $i;
+            }
+        }
+
+        // Fill free slots or rotate half the cache, whichever is larger.
+        // Even a full cache of size one admits a new entry on each scan.
+        $limit = max($this->cacheSize - count($this->cache), intdiv($this->cacheSize + 1, 2));
+        for ($j = max(0, count($misses) - $limit); $j < count($misses); ++$j) {
+            $i = $misses[$j];
+            $this->remember($texts[$i], $result[$i]);
+        }
+
+        return $result;
     }
 
     /**

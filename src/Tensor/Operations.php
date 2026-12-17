@@ -18,7 +18,7 @@ use InvalidArgumentException;
  * float32 the model was trained in.
  *
  * Performance notes:
- *   - matmulTransposed() is where nearly all time is spent. It computes 8
+ *   - DenseKernel tiles both operands for large projections. The fallback computes 8
  *     output columns per pass over each input row ("register blocking"), so
  *     each input value is loaded once for 8 multiply-adds. This measured
  *     1.5× faster without JIT and 2.4× faster with JIT than a plain dot product.
@@ -70,6 +70,10 @@ final class Operations
         }
 
         $init = $bias ?? array_fill(0, $m, 0.0);
+        // Small attention products don't amortize the large tile setup.
+        if ($m >= 16 && $m % 16 === 0 && $a->cols >= 128 && $n >= 2) {
+            return DenseKernel::multiply($a, $b, $init);
+        }
         // Pre-sized output rows, so the kernel only overwrites existing slots.
         $out = array_fill(0, $n, $init);
         $rowsA = $a->data;

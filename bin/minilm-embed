@@ -1,0 +1,55 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use MinilmPhp\Cli\EmbeddingStream;
+use MinilmPhp\Cli\WorkerPool;
+use MinilmPhp\Model\MiniLM;
+
+$args = array_slice($argv, 1);
+$workers = 1;
+$index = array_search('--workers', $args, true);
+if ($index !== false) {
+    $value = $args[$index + 1] ?? '';
+    if (!preg_match('/^(?:[1-9]|[1-5][0-9]|6[0-4])$/D', $value)) {
+        fwrite(STDERR, "Expected --workers N (1-64)\n");
+        exit(2);
+    }
+    $workers = (int) $value;
+    array_splice($args, $index, 2);
+}
+if (array_diff($args, ['--jsonl', '--binary'])) {
+    fwrite(STDERR, "Usage: minilm-embed [--workers N] [--jsonl] [--binary]\n");
+    exit(2);
+}
+$flags = '-d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=128M';
+if (!function_exists('opcache_get_status') || ini_get('opcache.restrict_api')
+    || !(opcache_get_status(false)['jit']['on'] ?? false)) {
+    fwrite(STDERR, "Warning: JIT off or status unavailable. Try php $flags\n");
+}
+$limit = ini_parse_quantity(ini_get('memory_limit'));
+if ($limit !== -1 && $limit < 512 * 1024 * 1024) {
+    fwrite(STDERR, "Need at least 512M. Run php -d memory_limit=1G $flags {$argv[0]}\n");
+    exit(2);
+}
+
+try {
+    require $GLOBALS['_composer_autoload_path'] ?? dirname(__DIR__) . '/vendor/autoload.php';
+    ini_set('serialize_precision', '-1');
+    $model = MiniLM::load('models/all-minilm-l6-v2');
+    $jsonl = in_array('--jsonl', $args, true);
+    $binary = in_array('--binary', $args, true);
+    if ($workers > 1 && !WorkerPool::available()) {
+        fwrite(STDERR, "Warning: pcntl or worker IPC unavailable; using one worker.\n");
+        $workers = 1;
+    }
+    if ($workers === 1) {
+        EmbeddingStream::run(STDIN, STDOUT, $model->embed(...), $jsonl, $binary);
+    } else {
+        (new WorkerPool())->run($model, $workers, $jsonl, $binary);
+    }
+} catch (Throwable $e) {
+    fwrite(STDERR, 'minilm-embed: ' . $e->getMessage() . "\n");
+    exit(1);
+}

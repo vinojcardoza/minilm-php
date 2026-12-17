@@ -100,6 +100,55 @@ final class ActivationTest extends TestCase
         $this->assertEqualsWithDelta(0.0, Activation::geluValue(-10.0), 1e-15);   // ≈ 0 for very negative x
     }
 
+    public function testGeluMatchesScalarAtGridAndSaturationBoundaries(): void
+    {
+        $values = [0.0, -0.0, 1e-300, -1e-300, INF, -INF, NAN];
+        for ($i = 0; $i <= 192; ++$i) {
+            foreach ([$i / 32, ($i + 0.5) / 32] as $point) {
+                $values[] = $point * sqrt(2.0);
+                $values[] = -$point * sqrt(2.0);
+            }
+        }
+        $actual = Activation::gelu(Matrix::fromRows([$values]))->row(0);
+        foreach ($values as $j => $value) {
+            $expected = Activation::geluValue($value);
+            if (is_nan($expected)) {
+                $this->assertTrue(is_nan($actual[$j]));
+            } else {
+                $this->assertSame($expected, $actual[$j]);
+            }
+        }
+    }
+
+    public function testGeluPreservesBitsOnBothSidesOfGridTies(): void
+    {
+        // == and === both consider -0.0 and +0.0 equal. Compare the
+        // double encodings instead, including underflow and saturation.
+        $values = [0.0, -0.0, 5e-324, -5e-324, PHP_FLOAT_MIN, -PHP_FLOAT_MIN,
+            PHP_FLOAT_MAX, -PHP_FLOAT_MAX, INF, -INF, NAN];
+        for ($i = 0; $i <= 192; ++$i) {
+            $point = ($i === 192 ? 6.0 : ($i + 0.5) / 32) / 0.70710678118654752440;
+            foreach ([1.0 - PHP_FLOAT_EPSILON, 1.0, 1.0 + PHP_FLOAT_EPSILON] as $factor) {
+                $values[] = $point * $factor;
+                $values[] = -$point * $factor;
+            }
+        }
+
+        $rows = [$values, array_reverse($values)];
+        $actual = Activation::gelu(Matrix::fromRows($rows));
+        foreach ($rows as $i => $row) {
+            foreach ($row as $j => $v) {
+                $expected = Activation::geluValue($v);
+                if (is_nan($expected)) {
+                    $this->assertTrue(is_nan($actual->get($i, $j)));
+                } else {
+                    $this->assertSame(pack('E', $expected), pack('E', $actual->get($i, $j)), "row $i, col $j");
+                }
+            }
+        }
+        $this->assertSame([[], []], Activation::gelu(Matrix::zeros(2, 0))->data);
+    }
+
     public function testGeluMatrixMatchesScalar(): void
     {
         $m = Matrix::fromRows([[-3, -0.5, 0, 0.5], [1, 2.75, -1.25, 7]]);

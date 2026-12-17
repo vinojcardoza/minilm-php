@@ -5,7 +5,12 @@ declare(strict_types=1);
 namespace MinilmPhp\Tests\Layers;
 
 use InvalidArgumentException;
+use MinilmPhp\Layers\Attention;
+use MinilmPhp\Layers\Embedding;
 use MinilmPhp\Layers\Encoder;
+use MinilmPhp\Layers\EncoderLayer;
+use MinilmPhp\Layers\FeedForward;
+use MinilmPhp\Layers\LayerNorm;
 use MinilmPhp\Model\ModelLoader;
 use MinilmPhp\Tensor\Matrix;
 use MinilmPhp\Tensor\Operations;
@@ -21,7 +26,7 @@ use MinilmPhp\Tokenizer\Tokenizer;
  */
 final class EncoderTest extends TestCase
 {
-    /** Shared with other test classes through SharedModel: loading takes ~1 s and ~310 MB. */
+    /** Share the loaded encoder with other test classes through SharedModel. */
     private static ?Encoder $encoder = null;
     private static ?Tokenizer $tokenizer = null;
     private static ?ModelLoader $model = null;
@@ -113,6 +118,51 @@ final class EncoderTest extends TestCase
         $b = self::$encoder->forward($ids, array_fill(0, count($ids), 1));
         $this->assertSame($a->toArray(), self::$encoder->forward($ids)->toArray()); // null = all 0
         $this->assertTrue(abs($a->get(1, 0) - $b->get(1, 0)) > 1e-6);
+    }
+
+    public function testDenseLoadedLayerMatchesOrdinaryWeightsOnReuse(): void
+    {
+        $model = self::$model;
+        $p = 'encoder.layer.0.';
+        $linear = static fn (string $name): array => [
+            $model->matrix("{$p}{$name}.weight"), $model->vector("{$p}{$name}.bias"),
+        ];
+        $ordinary = new EncoderLayer(
+            new Attention(
+                ...$linear('attention.self.query'), ...$linear('attention.self.key'), ...$linear('attention.self.value'),
+                ...$linear('attention.output.dense'), layerNorm: LayerNorm::fromLoader($model, "{$p}attention.output.LayerNorm"),
+                numHeads: $model->config()->numHeads,
+            ),
+            new FeedForward(
+                ...$linear('intermediate.dense'), ...$linear('output.dense'),
+                layerNorm: LayerNorm::fromLoader($model, "{$p}output.LayerNorm"),
+            ),
+        );
+        $loaded = self::$encoder->layers[0];
+        foreach ([1, 9, 65, 4, 1] as $n) {
+            $x = $model->rowsMatrix('embeddings.word_embeddings.weight', range(100, 99 + $n));
+            $mask = $n === 65 ? array_map(static fn (int $i): int => (int) ($i % 3 !== 0), range(0, 64)) : null;
+            $this->assertSame($ordinary->forward($x, $mask)->data, $loaded->forward($x, $mask)->data);
+        }
+        $this->assertThrows(InvalidArgumentException::class, fn () => $loaded->forward(Matrix::zeros(4, 383)), 'inner dimensions');
+    }
+
+    public function testPositionPrefixMatchesEagerTableAcrossRequests(): void
+    {
+        $model = self::$model;
+        $eager = new Embedding(
+            $model,
+            $model->matrix('embeddings.position_embeddings.weight'),
+            $model->matrix('embeddings.token_type_embeddings.weight'),
+            LayerNorm::fromLoader($model, 'embeddings.LayerNorm'),
+        );
+        $lazy = Embedding::fromLoader($model);
+        foreach ([4, 65, 2, 256, 512, 1, 512] as $n) {
+            $ids = range(100, 99 + $n);
+            $types = array_map(static fn (int $id): int => $id % 2, $ids);
+            $this->assertSame($eager->forward($ids, $types)->data, $lazy->forward($ids, $types)->data);
+        }
+        $this->assertThrows(InvalidArgumentException::class, fn () => $lazy->forward(array_fill(0, 513, 1), array_fill(0, 513, 0)), 'exceed');
     }
 
     public function testRejectsInvalidInput(): void

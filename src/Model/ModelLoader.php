@@ -6,6 +6,7 @@ namespace MinilmPhp\Model;
 
 use InvalidArgumentException;
 use MinilmPhp\Tensor\Matrix;
+use MinilmPhp\Tensor\ProjectionBlocks;
 use RuntimeException;
 
 /**
@@ -105,6 +106,17 @@ final class ModelLoader
         }
     }
 
+    /** @internal Forked processes must not share a seek offset for lazy lookups. */
+    public function reopenAfterFork(): void
+    {
+        $handle = fopen($this->directory . '/weights.bin', 'rb');
+        if (!$handle) {
+            throw new RuntimeException('Cannot reopen weights.bin');
+        }
+        fclose($this->handle);
+        $this->handle = $handle;
+    }
+
     /**
      * Architecture hyper-parameters from the copied config.json.
      *
@@ -195,7 +207,138 @@ final class ModelLoader
             throw new InvalidArgumentException("{$name} is not a 2-D tensor");
         }
 
-        return Matrix::fromFlat($this->floats($name), $shape[0], $shape[1]);
+        [$rows, $cols] = $shape;
+        $entry = $this->entry($name);
+        if ($rows <= 0 || $cols <= 0 || $entry['length'] !== $rows * $cols * 4) {
+            return Matrix::fromFlat($this->floats($name), $rows, $cols);
+        }
+
+        // Unpack directly into rows. A tensor-sized flat array would have to
+        // be reindexed and then copied again by array_chunk().
+        $bytes = $this->readBytes($entry['offset'], $entry['length']);
+        $format = 'g' . $cols;
+        $data = [];
+        for ($i = 0; $i < $rows; ++$i) {
+            $data[] = array_values(unpack($format, $bytes, $i * $cols * 4));
+        }
+
+        return new Matrix($data, $rows, $cols);
+    }
+
+    /**
+     * @internal Decode an encoder projection into 48 parallel streams.
+     *
+     * Physical row s holds logical rows s, s+48, s+96, ... . Both dense
+     * tile widths divide 48, so all weights in a tile share one offset.
+     * The ordinary matrix() API always returns the original logical shape.
+     */
+    public function projection(string $name): Matrix
+    {
+        $entry = $this->projectionEntry($name);
+        [$rows, $cols] = $entry['shape'];
+
+        return $this->projectionBlock($entry['offset'], intdiv($rows, 48), $cols);
+    }
+
+    /** @internal Split long projection streams only at 48-output boundaries. */
+    public function projectionBlocks(string $name): ProjectionBlocks
+    {
+        $entry = $this->projectionEntry($name);
+        [$rows, $cols] = $entry['shape'];
+        $offset = $entry['offset'];
+        $parts = [];
+        $remaining = intdiv($rows, 48);
+        while ($remaining > 0) {
+            // Keep complete rows under packed-array capacity steps. For
+            // 12,288 floats this gives 21+10+1 rows of 384 or 5+2+1 of 1536.
+            $limit = $remaining * $cols > 8192 ? 8192 : 4096;
+            $size = min($remaining, max(1, intdiv($limit, $cols)));
+            $parts[] = $this->projectionBlock($offset, $size, $cols);
+            $offset += $size * 48 * $cols * 4;
+            $remaining -= $size;
+        }
+
+        return new ProjectionBlocks($parts, $cols);
+    }
+
+    /** @return array{shape: list<int>, offset: int, length: int} */
+    private function projectionEntry(string $name): array
+    {
+        $entry = $this->entry($name);
+        $shape = $entry['shape'];
+        if (count($shape) !== 2 || $shape[0] < 48 || $shape[0] % 48 !== 0 || $shape[1] <= 0
+            || $entry['length'] !== $shape[0] * $shape[1] * 4) {
+            throw new InvalidArgumentException("Invalid projection shape or size for {$name}");
+        }
+
+        return $entry;
+    }
+
+    private function projectionBlock(int $offset, int $segments, int $cols): Matrix
+    {
+        $rowBytes = $cols * 4;
+        $bytes = $this->readBytes($offset, 48 * $segments * $rowBytes);
+        // Don't autoload the dense kernels at model load. The pair loop pays
+        // off only with the IR JIT. P requires a 64-bit PHP integer.
+        $pairs = PHP_INT_SIZE === 8 && PHP_VERSION_ID >= 80400 && ($segments * $cols) % 2 === 0
+            && function_exists('opcache_get_status') && !ini_get('opcache.restrict_api')
+            && (opcache_get_status(false)['jit']['on'] ?? false);
+        $streams = [];
+        if ($pairs) {
+            for ($s = 0; $s < 48; ++$s) {
+                $stream = '';
+                for ($i = $s * $rowBytes; $i < strlen($bytes); $i += 48 * $rowBytes) {
+                    $stream .= substr($bytes, $i, $rowBytes);
+                }
+                $streams[] = self::decodePairs($stream);
+            }
+        } else {
+            // In the interpreter, unpack rows at byte offsets and let
+            // array_merge reindex their one-based keys in a single pass.
+            $format = (pack('f', 1.0) === pack('g', 1.0) ? 'f' : 'g') . $cols;
+            for ($s = 0; $s < 48; ++$s) {
+                $pieces = [];
+                for ($i = $s * $rowBytes; $i < strlen($bytes); $i += 48 * $rowBytes) {
+                    $pieces[] = unpack($format, $bytes, $i);
+                }
+                $streams[] = array_merge(...$pieces);
+            }
+        }
+
+        return new Matrix($streams, 48, $segments * $cols);
+    }
+
+    /**
+     * Unpack one little-endian integer per two F32s. For a normal F32,
+     * the 24-bit significand times a signed power of two is exact in a
+     * PHP double. Delegate the whole stream to g for zeros, subnormals,
+     * infinities and NaNs. Never retain the intermediate integers.
+     *
+     * @return list<float>
+     */
+    private static function decodePairs(string $bytes): array
+    {
+        static $scale = null;
+        if ($scale === null) {
+            // Index by sign and biased exponent. Remove the bias of 127
+            // and account for the 23 fraction bits in the integer below.
+            $scale = [];
+            for ($i = 0; $i < 512; ++$i) {
+                $scale[] = ($i < 256 ? 1.0 : -1.0) * 2.0 ** (($i & 255) - 150);
+            }
+        }
+        $data = [];
+        foreach (\unpack('P*', $bytes) as $pair) {
+            $lo = ($pair >> 23) & 511;
+            $hi = ($pair >> 55) & 511;
+            if (($lo & 255) === 0 || ($hi & 255) === 0 || ($lo & 255) === 255 || ($hi & 255) === 255) {
+                return array_values(unpack('g*', $bytes));
+            }
+            $data[] = (($pair & 0x7fffff) | 0x800000) * $scale[$lo];
+            $data[] = ((($pair >> 32) & 0x7fffff) | 0x800000) * $scale[$hi];
+        }
+
+        return $data;
     }
 
     /**
@@ -308,8 +451,14 @@ final class ModelLoader
      */
     private function decode(int $offset, int $length): array
     {
+        // 'g*' = little-endian F32; unpack() keys start at 1.
+        return array_values(unpack('g*', $this->readBytes($offset, $length)));
+    }
+
+    private function readBytes(int $offset, int $length): string
+    {
         if ($length === 0) {
-            return [];
+            return '';
         }
         if (fseek($this->handle, $offset) !== 0) {
             throw new RuntimeException('Seek failed in weights.bin');
@@ -325,7 +474,6 @@ final class ModelLoader
             $bytes .= $chunk;
         }
 
-        // 'g*' = little-endian F32; unpack() keys start at 1, so re-index from 0.
-        return array_values(unpack('g*', $bytes));
+        return $bytes;
     }
 }

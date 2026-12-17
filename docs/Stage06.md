@@ -166,21 +166,28 @@ stage of the pipeline:
 
 ## Performance summary
 
-Measured on one CPU core, PHP 8.4 (`composer accuracy`, `composer encode -- --bench N`):
+The optimization runs used an Apple M4 with PHP 8.4 tracing JIT. Each workload
+embedded seven texts in batches of one, two and four. Warm timings exclude one
+warmup. Cold timings include loading the model in a fresh process but exclude
+PHP startup and autoloading. Each time is a median of ten samples.
 
-| Input | JIT on | JIT off |
-|---|---|---|
-| 5-token query | 0.12 s | 0.77 s |
-| 16 tokens | 0.37 s | 2.5 s |
-| 20-token sentence | 0.46 s | 3.1 s |
-| 64 tokens | 1.5 s | 10.7 s |
-| 256 tokens (maximum) | 6.7 s | ~45 s (projected, Stage 03) |
+| Workload | Original `95b7c08` | Optimized | Approximate change |
+|---|---:|---:|---:|
+| Warm, two runs | 609 / 611 ms | 162 / 162 ms | 3.8× faster |
+| Cold, two runs | 941 / 948 ms | 358 / 360 ms | 2.6× faster |
+| Peak PHP allocation | 339.4 MB | 221.1 MB | 35% lower |
 
-| Resource | Value |
-|---|---|
-| Model load | ~1 s |
-| Memory | ~310 MB for the loaded model (set `memory_limit` ≥ 512M) |
-| Disk | 86 MB `weights.bin` + 0.7 MB tokenizer files |
+These endpoints come from separate rounds. The last direct comparison with
+`95b7c08` measured 3.71× warm and 2.36× to 2.37× cold. The final loader change
+cut cold time another 8% to 9% against a fresh intermediate control.
+
+For local measurements, use `XDEBUG_MODE=off composer accuracy` for
+[single embeddings](Stage05.md#performance) or `composer encode -- --bench 64`
+for the [encoder only](Stage04.md#measurements). Neither command runs the
+seven-text workload. The accuracy run on PHP 8.4.28 matched all 25 published
+scores to four decimals, with a maximum absolute error of 0.000049.
+`XDEBUG_MODE=off composer test` passed 119 tests with 60,354 assertions and
+skipped the two optional fixture checks below.
 
 ## Open items
 
@@ -214,7 +221,7 @@ against them.
 |---|---|
 | 01 | Safetensors reader, PHP weight format (bit-exact) |
 | 02 | WordPiece tokenizer matching Hugging Face's fast tokenizer |
-| 03 | Tensor operations; register-blocked matmul at ~1 GFLOP/s with JIT; exact GELU |
+| 03 | Tensor operations, specialized projection kernels and exact GELU |
 | 04 | Six-layer BERT encoder |
 | 05 | Mean pooling, normalisation, `MiniLM` / `Embeddings` / `Similarity` API |
 | 06 | 25/25 published similarities reproduced to 4 decimals; per-dimension benchmarking ready |

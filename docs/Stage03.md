@@ -9,7 +9,22 @@ from, in pure PHP: matrix multiplication, softmax, LayerNorm, GELU and the
 reshaping needed for multi-head attention. Make the multiplication, which
 dominates the run time, as fast as PHP allows.
 
-## What was achieved
+## Current inference kernels
+
+`LinearProjections` selects the weight layout for attention and feed-forward
+layers. `DenseKernel`, `DenseTallKernel` and `DenseAttentionKernel` specialize
+common matrix shapes. `ProjectionBlocks` keeps the weights in smaller groups
+of rows. The general matrix path still handles unsupported shapes.
+
+`Activation::gelu()` evaluates the error function inside its matrix loop for
+common inputs. It keeps the original GELU formula. The regression tests compare
+specialized paths with scalar or general matrix results, including real weights.
+
+The rest of this document records the original design experiments. The timing
+estimates below predate the specialized kernels. See [Stage 04](Stage04.md#measurements)
+for current encoder timings.
+
+## Original implementation
 
 | Area | Result |
 |---|---|
@@ -71,9 +86,9 @@ header. 8,200 bytes doesn't fit in two 4 KiB pages, so the row takes three:
 wastes less: 23 bytes per float, 30% less memory. It runs at the same speed
 with JIT and 9% slower without, but it would need a second matrix type just for
 weights. It is recorded here as a **measured, ready-to-use optimisation** in case
-memory becomes the constraint. Encoder weights currently take 306 MB.
+memory becomes the constraint. The original matrix layout used 306 MB for encoder weights.
 
-## Design decision 2: one kernel for every multiply
+## Original design decision 2: one kernel for every multiply
 
 PyTorch stores a Linear weight as `[out_features, in_features]`, so a layer
 computes `x · Wᵀ`. A kernel for **A · Bᵀ** reads both operands row by row, which is
@@ -225,7 +240,7 @@ $h = Activation::gelu(Operations::linear(
 
 ## Running with JIT
 
-JIT gives a **5–7× speed-up** and is strongly recommended. It is part of
+JIT gave a 5–7× speedup in the original tests. It is part of
 OPcache, which ships with PHP:
 
 ```bash

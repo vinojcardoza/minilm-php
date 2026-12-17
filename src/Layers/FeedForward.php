@@ -22,6 +22,8 @@ use MinilmPhp\Tensor\Operations;
  */
 final readonly class FeedForward
 {
+    use LinearProjections;
+
     /**
      * @param Matrix      $intermediate     Expansion weight [intermediate, hidden].
      * @param list<float> $intermediateBias Expansion bias [intermediate].
@@ -50,13 +52,19 @@ final readonly class FeedForward
     {
         $p = "encoder.layer.{$layer}.";
 
-        return new self(
-            $model->matrix("{$p}intermediate.dense.weight"),
+        [$weights, $projections] = self::loadWeights(
+            $model, 1, intermediate: "{$p}intermediate.dense", output: "{$p}output.dense",
+        );
+        $block = new self(
+            $weights['intermediate'],
             $model->vector("{$p}intermediate.dense.bias"),
-            $model->matrix("{$p}output.dense.weight"),
+            $weights['output'],
             $model->vector("{$p}output.dense.bias"),
             LayerNorm::fromLoader($model, "{$p}output.LayerNorm"),
         );
+        $block->projections = $projections;
+
+        return $block;
     }
 
     /**
@@ -70,8 +78,11 @@ final readonly class FeedForward
      */
     public function forward(Matrix $x): Matrix
     {
-        $h = Activation::gelu(Operations::linear($x, $this->intermediate, $this->intermediateBias));
+        $h = Activation::gelu($this->linear(
+            $x, $this->projections['intermediate'] ?? $this->intermediate, $this->intermediateBias,
+        ));
+        $y = $this->linear($h, $this->projections['output'] ?? $this->output, $this->outputBias);
 
-        return $this->layerNorm->forward(Operations::add(Operations::linear($h, $this->output, $this->outputBias), $x));
+        return $this->layerNorm->forward(Operations::add($y, $x));
     }
 }

@@ -20,7 +20,7 @@ use MinilmPhp\Tokenizer\Tokenizer;
  *
  * Example:
  *
- *   $model = MiniLM::load(__DIR__ . '/models/all-minilm-l6-v2');   // ~1 s, ~310 MB; reuse it
+ *   $model = MiniLM::load(__DIR__ . '/models/all-minilm-l6-v2');   // ~220 MB on 64-bit PHP; reuse it
  *   $vector = $model->embed('The weather is lovely today.');      // list of 384 floats, length 1
  */
 final class MiniLM

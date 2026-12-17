@@ -15,8 +15,8 @@ all 25 published reference similarities are reproduced to 4 decimals
 ## Requirements
 
 - PHP ≥ 8.2 with `ext-intl` and `ext-mbstring` (both standard)
-- ~512 MB `memory_limit` (the loaded model uses ~310 MB)
-- Recommended: OPcache JIT, which makes it **5–7× faster**
+- Start with `memory_limit=512M` for inference. Large corpora need more memory.
+- Recommended: OPcache tracing JIT. Disable Xdebug when measuring performance.
 
 ## Installation
 
@@ -49,10 +49,10 @@ use MinilmPhp\Model\MiniLM;
 use MinilmPhp\Tasks\Embeddings;
 use MinilmPhp\Tasks\Similarity;
 
-$model = MiniLM::load(__DIR__ . '/models/all-minilm-l6-v2');   // ~1 s: load once, reuse
+$model = MiniLM::load(__DIR__ . '/models/all-minilm-l6-v2');   // Load once and reuse.
 
 // Embeddings (unit-length, 384 dimensions)
-$embeddings = new Embeddings($model);                        // with an LRU cache
+$embeddings = new Embeddings($model);                        // Caches up to 1,000 texts.
 $v = $embeddings->embed('The weather is lovely today.');
 $blob = Embeddings::toBinary($v);                            // 1,536 bytes for storage
 $v = Embeddings::fromBinary($blob);
@@ -63,6 +63,18 @@ $similarity->compare('The weather is lovely today.', "It's so sunny outside!"); 
 $similarity->rank('A man is eating pasta.', $documents, topK: 3);
 // [['index' => …, 'text' => …, 'score' => 0.7035], …]
 ```
+
+## Stream embeddings
+
+Run from the directory containing `models/all-minilm-l6-v2`. In a source checkout,
+replace `vendor/bin/minilm-embed` with `bin/minilm-embed`.
+
+```bash
+printf 'First sentence\nSecond sentence\n' | php -d memory_limit=512M vendor/bin/minilm-embed
+```
+
+The command writes one JSON vector per line in input order. For bulk jobs,
+see [input formats and parallel workers](docs/Stage05.md#streaming-embeddings).
 
 ## Enabling JIT
 
@@ -77,14 +89,16 @@ memory_limit=512M
 
 ## Performance
 
-One CPU core, PHP 8.4, full model:
+On an Apple M4 with PHP 8.4.28 and tracing JIT, `composer accuracy` loaded
+the model in 0.15 s and reported 207 MiB of PHP memory after loading.
 
-| Input length | JIT on | JIT off |
-|---|---|---|
-| 5 tokens | 0.12 s | 0.77 s |
-| 16 tokens | 0.37 s | 2.5 s |
-| 64 tokens | 1.5 s | 10.7 s |
-| 256 tokens (maximum) | 6.7 s | ~45 s |
+| Text length | One embedding, best of three after warmup |
+|---|---:|
+| 5 tokens | 17 ms |
+| 20 tokens | 44 ms |
+| 56 tokens | 126 ms |
+
+See [Stage 06](docs/Stage06.md#performance-summary) for comparisons with the original version.
 
 Good for indexing, background jobs and moderate request volumes. For
 high-throughput serving, a native runtime will be much faster.
@@ -126,9 +140,8 @@ such as Greek sigma, zero-width characters and CJK text, and processes about
 ### 3. Tensor operations ([docs/Stage03.md](docs/Stage03.md))
 
 The maths toolkit: matrix multiplication, softmax, LayerNorm, GELU and the
-reshaping needed for attention heads. Every layout and loop style was
-benchmarked. The chosen multiply kernel computes 8 outputs per pass and
-reaches ~1 GFLOP/s with JIT. PHP has no `erf()`, so the exact GELU uses a
+reshaping needed for attention heads. Generated kernels handle common projection shapes.
+Other shapes use the general matrix operations. PHP has no `erf()`, so the exact GELU uses a
 custom one, accurate to 3e-15.
 
 ### 4. Six transformer encoder layers ([docs/Stage04.md](docs/Stage04.md))

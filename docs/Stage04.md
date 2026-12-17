@@ -17,13 +17,20 @@ token out.
 | Correctness | Reproduces the sentence-transformers reference similarities **0.6660 / 0.1046 / 0.1411** exactly (4 decimals) |
 | Padding | Attention mask support; trimming padding gives results identical (1e-12) to the masked full sequence |
 | Debugging | `hiddenStates()` returns the output of the embeddings and of every layer (like `output_hidden_states=True`) |
-| Speed | **16 tokens: 0.37 s with JIT**, 2.5 s without (measured, full 6 layers) |
-| Memory | Whole encoder loaded in ~1 s, **309 MB** |
+| Speed | 33 ms for 16 tokens across all six layers with tracing JIT on an Apple M4 |
+| Memory | 207 MiB of PHP memory after loading the encoder |
 | Tools | `composer encode -- "text"` runs the encoder; `--bench N` times a forward pass |
 | Tests | 12 new tests: each layer vs a loop-by-loop reference, plus the real model end to end |
-| `composer test` | Now runs with JIT and a 1 GB memory limit: whole suite in ~8 s |
+| `composer test` | Runs with tracing JIT and a 1G memory limit |
 
 ## Architecture
+
+The diagrams describe the math. The encoder reads position embeddings only
+up to the longest sequence seen so far. Attention and feed-forward layers
+share `LinearProjections` for loading and multiplying blocked weights.
+For 32-wide heads with at least 64 tokens, PHP 8.4 or later can use the dense
+attention path with JIT enabled. It handles leftover columns separately and
+preserves padding masks. Other shapes still use the general attention path.
 
 ```mermaid
 flowchart TD
@@ -169,29 +176,19 @@ OK: 69 passed, 0 failed, 1 skipped, 4356 assertions (7.73s)
 
 ## Measurements
 
-Full 6-layer forward pass, measured with `tools/encode.php --bench N` (best of 3,
-after a warm-up, one CPU core, PHP 8.4):
+Run `XDEBUG_MODE=off composer encode -- --bench 64` and substitute the
+sequence length. The command times three forward passes after one warmup.
+It starts with token IDs, so it excludes tokenization and sentence pooling.
 
-| Tokens | JIT on | JIT off |
-|---|---|---|
-| 8 | 0.19 s | 1.23 s |
-| 16 | **0.37 s** | **2.53 s** |
-| 32 | 0.76 s | – |
-| 64 | 1.51 s | 10.7 s |
-| 128 | 3.13 s | – |
-| 256 (maximum) | 6.70 s | – |
+| Tokens | Best | Mean |
+|---|---:|---:|
+| 16 | 33 ms | 33 ms |
+| 64 | 136 ms | 137 ms |
+| 128 | 284 ms | 284 ms |
+| 256 | 628 ms | 630 ms |
 
-Time grows almost linearly with length: the Linear layers dominate, and
-attention's quadratic part stays small up to 256 tokens. These numbers agree
-with the Stage 03 projections (e.g. 365 ms projected vs 373 ms measured for 16
-tokens).
-
-| Metric | Value |
-|---|---|
-| Encoder load time | ~1 s |
-| Encoder memory | 309 MB (word-embedding table read on demand) |
-| Peak during the full test suite | ~640 MB (several model copies held by different tests) |
-| Typical sentence (8–20 tokens), JIT on | 0.2–0.5 s |
+On an Apple M4 with PHP 8.4.28 and tracing JIT, each process loaded the
+encoder in 0.13 s and reported 207 MiB of PHP memory before the warmup.
 
 ## Usage
 
@@ -233,11 +230,11 @@ composer encode -- --bench 64
 1. **The pipeline is numerically right.** Matching all three published similarities to
    four decimals is strong evidence that weights, tokenizer and every layer agree
    with the original model. Stage 06 will tighten this to per-dimension comparisons.
-2. **Batching brings no speed-up in PHP.** The kernel's cost is per multiply-add,
-   so `encode()` runs each text at its real length rather than paying for padding.
+2. `encode()` processes each text at its real length to avoid padding work.
+   The [CLI](Stage05.md#streaming-embeddings) can process independent texts in parallel.
 3. **Layers own their residual and LayerNorm**, as in Hugging Face, so the classes
    map one-to-one onto the checkpoint names and the reference code.
-4. **The test suite now runs with JIT** (`composer test`): 7.7 s instead of over 30 s.
+4. Use `XDEBUG_MODE=off composer test` to avoid disabling JIT through Xdebug.
 
 ## Next: Stage 05
 

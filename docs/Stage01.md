@@ -164,7 +164,19 @@ $vectors = $model->rows('embeddings.word_embeddings.weight', [101, 7592, 102]);
 OK: 15 passed, 0 failed, 0 skipped, 245 assertions (2.49s, peak 314.4 MB)
 ```
 
-## Measurements
+## Loading weights for inference
+
+The on-disk format has not changed. Existing `weights.bin` and `weights.php`
+files work without reconversion. For supported projections, `ModelLoader`
+decodes float32 values in pairs and groups complete rows into blocks at
+48-output boundaries. This keeps PHP arrays smaller without quantizing the
+weights. Word embeddings still come from individual reads. Forked CLI workers
+reopen the file so their seeks cannot interfere with one another.
+
+## Original array measurements
+
+The figures below describe loading plain PHP arrays, not the optimized
+encoder. See [Stage 04](Stage04.md#measurements) for current load time and memory.
 
 | Metric | Value |
 |---|---|

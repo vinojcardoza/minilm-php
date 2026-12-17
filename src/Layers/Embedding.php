@@ -19,12 +19,21 @@ use MinilmPhp\Tensor\Operations;
  * - token type: 2 × 384 table, segment A/B (always 0 for single sentences)
  *
  * The word table (~330 MB as PHP arrays) is never loaded whole: each call
- * reads only the rows of the tokens present from weights.bin. The two small
- * tables are loaded into memory once.
+ * reads only the rows of the tokens present from weights.bin. The position
+ * table grows to the longest sequence seen. Token types are loaded once.
  */
 final class Embedding
 {
     private const WORD = 'embeddings.word_embeddings.weight';
+    private const POSITION = 'embeddings.position_embeddings.weight';
+
+    private int $maxPositions;
+
+    /** @internal */
+    public function reopenAfterFork(): void
+    {
+        $this->model->reopenAfterFork();
+    }
 
     /**
      * @param ModelLoader $model           Converted weights, used for word-row lookups.
@@ -34,10 +43,11 @@ final class Embedding
      */
     public function __construct(
         private readonly ModelLoader $model,
-        private readonly Matrix $positions,
+        private Matrix $positions,
         private readonly Matrix $tokenTypes,
         private readonly LayerNorm $layerNorm,
     ) {
+        $this->maxPositions = $positions->rows;
     }
 
     /**
@@ -49,12 +59,15 @@ final class Embedding
      */
     public static function fromLoader(ModelLoader $model): self
     {
-        return new self(
+        $embedding = new self(
             $model,
-            $model->matrix('embeddings.position_embeddings.weight'),
+            $model->rowsMatrix(self::POSITION, []),
             $model->matrix('embeddings.token_type_embeddings.weight'),
             LayerNorm::fromLoader($model, 'embeddings.LayerNorm'),
         );
+        $embedding->maxPositions = $model->shape(self::POSITION)[0];
+
+        return $embedding;
     }
 
     /**
@@ -74,11 +87,17 @@ final class Embedding
         if (count($typeIds) !== $n) {
             throw new InvalidArgumentException('Embedding: ids and typeIds must have the same length');
         }
-        if ($n > $this->positions->rows) {
-            throw new InvalidArgumentException("Embedding: {$n} tokens exceed the {$this->positions->rows} position embeddings");
+        if ($n > $this->maxPositions) {
+            throw new InvalidArgumentException("Embedding: {$n} tokens exceed the {$this->maxPositions} position embeddings");
         }
 
         $words = $this->model->rowsMatrix(self::WORD, $ids);
+        // Positions always start at zero. Decode each missing weight row once,
+        // without limiting direct encoder calls to the tokenizer's max length.
+        if ($n > $this->positions->rows) {
+            $extra = $this->model->rows(self::POSITION, range($this->positions->rows, $n - 1));
+            $this->positions = new Matrix(array_merge($this->positions->data, $extra), $n, $this->positions->cols);
+        }
         $positions = new Matrix(array_slice($this->positions->data, 0, $n), $n, $this->positions->cols);
         $types = new Matrix(array_map($this->tokenTypeRow(...), $typeIds), $n, $this->tokenTypes->cols);
 

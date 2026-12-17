@@ -11,12 +11,13 @@ use MinilmPhp\Layers\FeedForward;
 use MinilmPhp\Layers\LayerNorm;
 use MinilmPhp\Tensor\Activation;
 use MinilmPhp\Tensor\Matrix;
+use MinilmPhp\Tensor\Operations;
 use MinilmPhp\Tests\TestCase;
 
 /**
  * Layer classes on small random weights, checked against straightforward
- * loop-by-loop implementations of the BERT formulas. The reference code below
- * deliberately does not use Operations, so a bug there cannot hide here.
+ * loop-by-loop implementations of the BERT formulas. The naive references
+ * don't use Operations. The 32-feature test also checks the old sliced path.
  */
 final class LayersUnitTest extends TestCase
 {
@@ -50,6 +51,63 @@ final class LayersUnitTest extends TestCase
         $expected = self::naiveAttention($x->data, $w, null);
         foreach ($expected as $i => $row) {
             $this->assertFloatsEqual($row, $out->row($i), 1e-12, "token {$i}");
+        }
+    }
+
+    public function testAttention32MatchesSlicedHeadsExactly(): void
+    {
+        // Compare the direct head reads to the original slice, multiply,
+        // scale and transpose path, including a nonzero head offset.
+        $width = 64;
+        $weights = [];
+        foreach (['q', 'k', 'v', 'out'] as $name) {
+            $weights[$name] = [$this->matrix($width, $width), $this->vector($width)];
+        }
+        $norm = new LayerNorm($this->vector($width), $this->vector($width));
+        $attention = new Attention(
+            ...$weights['q'], ...$weights['k'], ...$weights['v'], ...$weights['out'],
+            layerNorm: $norm, numHeads: 2,
+        );
+        // Cross the dense dispatch threshold, both projection widths and
+        // all inner remainders. The last key can lie outside the dense prefix.
+        foreach ([1, 4, 5, 6, 7, 8, 17, 63, 64, 65, 66, 79, 96, 129] as $n) {
+            $x = $this->matrix($n, $width);
+            $q = Operations::linear($x, ...$weights['q']);
+            $k = Operations::linear($x, ...$weights['k']);
+            $v = Operations::linear($x, ...$weights['v']);
+            $mask = array_fill(0, $n, 1);
+            if ($n > 1) {
+                $mask[1] = 0;
+            }
+            $masks = [null, $mask];
+            if ($n >= 64) {
+                $mask[$n - 2] = 0;
+                $masks[] = $mask;
+                $lastOnly = array_fill(0, $n, 0);
+                $lastOnly[$n - 1] = 1;
+                $masks[] = $lastOnly;
+                $firstOnly = array_fill(0, $n, 0);
+                $firstOnly[0] = 1;
+                $masks[] = $firstOnly;
+                $masks[] = array_map(static fn (int $i): int => (int) ($i % 3 !== 1), range(0, $n - 1));
+            }
+            if ($n === 17 || $n === 64 || $n === 65 || $n === 79) {
+                $this->assertThrows(InvalidArgumentException::class, fn () => $attention->forward($x, [1]), 'mask length');
+                $this->assertThrows(InvalidArgumentException::class, fn () => $attention->forward($x, array_fill(0, $n, 0)), 'every column');
+            }
+            foreach ($masks as $padding) {
+                $heads = [];
+                foreach ([0, 32] as $start) {
+                    $qh = Operations::sliceColumns($q, $start, 32);
+                    $kh = Operations::sliceColumns($k, $start, 32);
+                    $vh = Operations::sliceColumns($v, $start, 32);
+                    $scores = Operations::scale(Operations::matmulTransposed($qh, $kh), 1.0 / sqrt(32));
+                    $heads[] = Operations::matmul(Operations::softmaxRows($scores, $padding), $vh);
+                }
+                $projection = Operations::linear(Operations::concatColumns($heads), ...$weights['out']);
+                $expected = $norm->forward(Operations::add($projection, $x));
+                $this->assertSame($expected->data, $attention->forward($x, $padding)->data, "tokens=$n");
+            }
         }
     }
 
